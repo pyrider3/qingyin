@@ -228,6 +228,10 @@ XASR_PREVIEW = 'x-asr-preview'
 SILERO_VAD = 'silero-vad'
 SILERO_VAD_SHA256 = '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6'
 SILERO_VAD_URL = _GH_ASR + 'silero_vad.onnx'
+SPEAKER_MODEL = 'speaker-zh'
+SPEAKER_MODEL_FILE = '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'
+SPEAKER_MODEL_SHA256 = 'e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25'
+SPEAKER_MODEL_URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/' + SPEAKER_MODEL_FILE
 PREVIEW_REVISION = '8e40c43232a1c5c66c82111efc5820d3accca11b'
 PREVIEW_BASE = 'https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/' + PREVIEW_REVISION + '/'
 PREVIEW_SIZES = {'encoder.int8.onnx': 165462184, 'decoder.int8.onnx': 71664561, 'tokens.txt': 75756}
@@ -315,6 +319,23 @@ def download_silero_vad():
     print('Silero VAD 模型已安装', flush=True)
 
 
+def download_speaker():
+    base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'qingyin/speaker'
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / SPEAKER_MODEL_FILE
+    if target.is_file() and sha256_of(target) == SPEAKER_MODEL_SHA256:
+        print('中文声纹模型已安装', flush=True)
+        return
+    part = base / (SPEAKER_MODEL_FILE + '.part')
+    print('正在下载 3D-Speaker CAM++ 中文声纹模型（约 27 MB）', flush=True)
+    fetch(SPEAKER_MODEL_URL, part, progress=Progress())
+    if sha256_of(part) != SPEAKER_MODEL_SHA256:
+        part.unlink(missing_ok=True)
+        raise RuntimeError('声纹模型校验失败，已删除不完整文件，请重新下载')
+    os.replace(part, target)
+    print('中文声纹模型已安装', flush=True)
+
+
 def download(name):
     if name == PREVIEW:
         return download_preview()
@@ -322,6 +343,8 @@ def download(name):
         return download_xasr_preview()
     if name == SILERO_VAD:
         return download_silero_vad()
+    if name == SPEAKER_MODEL:
+        return download_speaker()
     if name in SHERPA_MODELS:
         return download_sherpa(name)
     # The normal launcher is offline; explicit model downloads may go online.
@@ -358,7 +381,7 @@ def download(name):
 
 
 if __name__ == '__main__':
-    valid = (*MODELS, PREVIEW, XASR_PREVIEW, SILERO_VAD)
+    valid = (*MODELS, PREVIEW, XASR_PREVIEW, SILERO_VAD, SPEAKER_MODEL)
     if len(sys.argv) != 2 or sys.argv[1] not in valid:
         raise SystemExit('请选择模型：' + ', '.join(valid))
     try:

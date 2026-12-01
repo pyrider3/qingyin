@@ -46,6 +46,40 @@ AUTO_STOP_PRESETS = [
     (1800, '1.8 秒'),
 ]
 
+SPEAKER_PRESETS = [
+    (0.45, '宽松'),
+    (0.55, '标准'),
+    (0.65, '严格'),
+]
+
+VOICEPRINT_PROMPTS = [
+    '建议朗读第 1 句：「今天天气不错，我正在测试青音的本地语音输入功能」',
+    '建议朗读第 2 句：「打开代码编辑器，检查配置文件并运行自动化测试」',
+    '建议朗读第 3 句：「帮我整理一下今天的待办事项，顺便核对会议时间」',
+]
+
+SPEAKER_MODEL_NAME = '3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'
+
+
+def _voiceprint_paths():
+    base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'qingyin'
+    return base / 'speaker' / SPEAKER_MODEL_NAME, base / 'private' / 'voiceprint.json'
+
+
+def _voiceprint_info():
+    model_p, prof_p = _voiceprint_paths()
+    model_ok = model_p.is_file() and model_p.stat().st_size > 1_000_000
+    count, dur = 0, 0.0
+    if prof_p.is_file():
+        try:
+            raw = json.loads(prof_p.read_text(encoding='utf-8'))
+            samples = raw.get('samples', []) if raw.get('version') == 1 else []
+            count = len(samples)
+            dur = round(sum(float(s.get('duration', 0.0)) for s in samples), 1)
+        except (OSError, ValueError):
+            pass
+    return model_ok, count, dur
+
 MODEL_META = {
     'x-asr-zh-en': dict(
         title='X-ASR 中英极速',
@@ -538,10 +572,15 @@ class Settings(Gtk.Application):
         self.whisper_buttons = {}
         self.idle_buttons = {}
         self.auto_stop_buttons = {}
+        self.speaker_buttons = {}
         self.lang_buttons = {}
         self.auto_stop_ms = 0
+        self.speaker_threshold = 0.55
         self.test_recorder = None
         self.test_wav = None
+        self.vp_recorder = None
+        self.vp_wav = None
+        self.vp_mode = None
 
     def do_activate(self):
         if self.get_active_window():
@@ -690,14 +729,17 @@ class Settings(Gtk.Application):
 
     def close(self, *_):
         self.closed = True
-        if self.test_recorder is not None:
-            try:
-                self.test_recorder.kill()
-            except Exception:
-                pass
-            self.test_recorder = None
-        if self.test_wav is not None:
-            self.test_wav.unlink(missing_ok=True)
+        for proc_attr, wav_attr in (('test_recorder', 'test_wav'), ('vp_recorder', 'vp_wav')):
+            proc = getattr(self, proc_attr, None)
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                setattr(self, proc_attr, None)
+            wav = getattr(self, wav_attr, None)
+            if wav is not None:
+                wav.unlink(missing_ok=True)
         if self.status_timer:
             GLib.source_remove(self.status_timer)
             self.status_timer = 0
@@ -802,6 +844,8 @@ class Settings(Gtk.Application):
         self.clipboard_fb.set_active(cfg.get('clipboard_fallback', True))
         self.clean_fillers.set_active(cfg.get('clean_fillers', False))
         self.sound_fb.set_active(cfg.get('sound_feedback', True))
+        self.speaker_verify.set_active(cfg.get('speaker_verify', False))
+        self.set_speaker_threshold(float(cfg.get('speaker_threshold', 0.55)))
         self.panel.set_active(cfg.get('show_panel', False))
         self.preview.set_active(cfg.get('live_preview', True))
         self.learning.set_active(cfg.get('learning', True))
@@ -830,7 +874,7 @@ class Settings(Gtk.Application):
             widget.connect('notify::selected', self.mark_dirty)
         for widget in (
             self.resident, self.punctuation, self.auto, self.clipboard_fb,
-            self.clean_fillers, self.sound_fb, self.panel, self.preview, self.learning, self.rime,
+            self.clean_fillers, self.sound_fb, self.speaker_verify, self.panel, self.preview, self.learning, self.rime,
         ):
             widget.connect('notify::active', self.mark_dirty)
         self.beam.connect('value-changed', self.mark_dirty)
@@ -1180,6 +1224,8 @@ class Settings(Gtk.Application):
             punctuation=self.punctuation.get_active(),
             learning=self.learning.get_active(),
             clean_fillers=self.clean_fillers.get_active(),
+            speaker_verify=self.speaker_verify.get_active(),
+            speaker_threshold=self.speaker_threshold,
             context='',
         )
         sock_path = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / 'qingyin/model.sock'
@@ -1204,6 +1250,8 @@ class Settings(Gtk.Application):
                 reply = json.loads(f.readline())
                 if 'error' in reply:
                     raise RuntimeError(reply['error'])
+                if reply.get('speaker_rejected'):
+                    return f"__SPEAKER_REJECTED__:{reply.get('speaker_score', 0)}"
                 return reply.get('text', '')
         root = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(
@@ -1219,6 +1267,8 @@ class Settings(Gtk.Application):
             reply = json.loads(proc.stdout.readline())
             if 'error' in reply:
                 raise RuntimeError(reply['error'])
+            if reply.get('speaker_rejected'):
+                return f"__SPEAKER_REJECTED__:{reply.get('speaker_score', 0)}"
             return reply.get('text', '')
         finally:
             proc.kill()
@@ -1231,6 +1281,9 @@ class Settings(Gtk.Application):
         self.test_btn.set_label('开始试说')
         if error:
             self.test_result.set_text(f'试说失败：{error}')
+        elif text.startswith('__SPEAKER_REJECTED__:'):
+            score = text.split(':', 1)[1]
+            self.test_result.set_text(f'已拦截非本人声音（相似度 {score} < 阈值 {self.speaker_threshold:.2f}，耗时 {ms} ms）。')
         elif not text:
             self.test_result.set_text(f'未检测到有效语音（耗时 {ms} ms），请检查麦克风输入。')
         else:
@@ -1514,6 +1567,54 @@ class Settings(Gtk.Application):
         self.sound_fb = Gtk.Switch(active=self.config.get('sound_feedback', True))
         self.add_row(mic_card, '轻量提示音反馈', '开始录音与停止转写时播放 35 ms 极轻清脆滴答声（不开浮窗也能确认状态）', self.sound_fb)
 
+        # Voiceprint lock card (3D-Speaker CAM++ local speaker verification)
+        vp_card = self.make_card(page, '声纹锁定（仅识别本人声音）')
+        self.vp_badge = label('未录入声纹', 'badge', wrap=False)
+        self.speaker_verify = Gtk.Switch(active=self.config.get('speaker_verify', False))
+        self.add_row(
+            vp_card,
+            '仅识别本人声音',
+            '用 3D-Speaker CAM++ 分段校验声纹（~20 ms · 0 显存），自动丢弃旁人或环境插话',
+            self.speaker_verify,
+            badge=self.vp_badge,
+        )
+
+        self.speaker_threshold = float(self.config.get('speaker_threshold', 0.55))
+        spk_seg = hbox(2)
+        spk_seg.add_css_class('seg-group')
+        for val, text in SPEAKER_PRESETS:
+            b = Gtk.Button(label=text)
+            b.add_css_class('seg')
+            b.connect('clicked', lambda _, v=val: self.set_speaker_threshold(v))
+            spk_seg.append(b)
+            self.speaker_buttons[val] = b
+        self.sync_speaker_pills(self.speaker_threshold)
+        self.add_row(vp_card, '声纹匹配严格度', '宽松（0.45）防误拒；标准（0.55）推荐；严格（0.65）强过滤旁人', spk_seg)
+
+        self.vp_download_btn = self.ghost('下载中文声纹模型（27 MB）', self.download_speaker_model)
+        self.vp_bar = Gtk.ProgressBar()
+        self.vp_bar.add_css_class('meter')
+        self.vp_bar.set_visible(False)
+        self.vp_download_box = vbox(8)
+        self.vp_download_box.append(self.vp_download_btn)
+        self.vp_download_box.append(self.vp_bar)
+
+        self.vp_prompt = label(VOICEPRINT_PROMPTS[0], 'callout')
+        vp_actions = hbox(10)
+        self.vp_enroll_btn = Gtk.Button(label='录制声纹样本')
+        self.vp_enroll_btn.add_css_class('primary')
+        self.vp_enroll_btn.connect('clicked', lambda _: self.toggle_vp_capture('enroll'))
+        self.vp_verify_btn = self.ghost('实测声纹匹配', lambda _: self.toggle_vp_capture('verify'))
+        self.vp_clear_btn = self.ghost('清空声纹', self.clear_voiceprint)
+        self.vp_clear_btn.add_css_class('danger')
+        vp_actions.append(self.vp_enroll_btn)
+        vp_actions.append(self.vp_verify_btn)
+        vp_actions.append(self.vp_clear_btn)
+
+        self.vp_status = label('仅在本地保存私有声纹向量，绝不留存录音；推荐用平常说话音量录入 2～3 句。', 'muted')
+        self.add_block(vp_card, self.vp_download_box, self.vp_prompt, vp_actions, self.vp_status)
+        self.sync_voiceprint_ui()
+
         kbd_card = self.make_card(page, '全局快捷键（niri）')
         shortcuts = [
             ('开始录音 / 停止并转写', '极速引擎瞬间上屏（约 0.2 秒）', ['Win', 'A']),
@@ -1542,6 +1643,158 @@ class Settings(Gtk.Application):
             tile.append(label(d, 'muted'))
             pgrid.attach(tile, idx % 2, idx // 2, 1, 1)
         page.append(pgrid)
+
+    def set_speaker_threshold(self, val):
+        if abs(self.speaker_threshold - val) > 1e-4:
+            self.speaker_threshold = val
+            self.sync_speaker_pills(val)
+            self.mark_dirty()
+        else:
+            self.sync_speaker_pills(val)
+
+    def sync_speaker_pills(self, val):
+        nearest = min(SPEAKER_PRESETS, key=lambda item: abs(item[0] - val))[0]
+        for preset, btn in self.speaker_buttons.items():
+            if preset == nearest:
+                btn.add_css_class('active')
+            else:
+                btn.remove_css_class('active')
+
+    def sync_voiceprint_ui(self):
+        model_ok, count, dur = _voiceprint_info()
+        self.vp_download_box.set_visible(not model_ok)
+        self.vp_enroll_btn.set_sensitive(model_ok and self.vp_recorder is None)
+        self.vp_verify_btn.set_sensitive(model_ok and count > 0 and self.vp_recorder is None)
+        self.vp_clear_btn.set_visible(count > 0)
+        if count > 0:
+            self.vp_badge.set_text(f'已录入 {count} 段 · {dur:.1f}s')
+            self.vp_badge.add_css_class('accent')
+            idx = min(count, len(VOICEPRINT_PROMPTS) - 1)
+            if count >= 3:
+                self.vp_prompt.set_text('✓ 本人声纹样本已充足（可继续补充不同语速/距离的样本，或点击「实测声纹匹配」检验拦截效果）。')
+            else:
+                self.vp_prompt.set_text(VOICEPRINT_PROMPTS[idx])
+        else:
+            self.vp_badge.set_text('未录入声纹')
+            self.vp_badge.remove_css_class('accent')
+            self.vp_prompt.set_text(VOICEPRINT_PROMPTS[0])
+
+    def download_speaker_model(self, *_):
+        self.run_download(
+            'speaker-zh',
+            '3D-Speaker 中文声纹模型',
+            self.vp_download_btn,
+            self.vp_status,
+            self.vp_bar,
+            self._speaker_download_done,
+        )
+
+    def _speaker_download_done(self, error):
+        if self.closed:
+            return False
+        self.vp_download_btn.set_sensitive(True)
+        if error:
+            self.vp_status.set_text(error)
+        else:
+            self.vp_status.set_text('中文声纹模型已安装 ✓ 请点击「录制声纹样本」录入本人声音。')
+            self.sync_voiceprint_ui()
+        return False
+
+    def toggle_vp_capture(self, mode):
+        if self.vp_recorder is not None:
+            proc = self.vp_recorder
+            wav = self.vp_wav
+            active_mode = self.vp_mode
+            self.vp_recorder = None
+            self.vp_mode = None
+            self.vp_enroll_btn.set_sensitive(False)
+            self.vp_verify_btn.set_sensitive(False)
+            self.vp_enroll_btn.set_label('处理中…' if active_mode == 'enroll' else '录制声纹样本')
+            self.vp_verify_btn.set_label('匹配中…' if active_mode == 'verify' else '实测声纹匹配')
+            self.vp_status.set_text('正在本地提取 192 维声纹特征…')
+
+            def finish():
+                try:
+                    proc.send_signal(signal.SIGINT)
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    root = Path(__file__).resolve().parents[1]
+                    cmd = [str(root / '.venv/bin/python'), str(root / 'python/speaker.py'), active_mode, str(wav)]
+                    if active_mode == 'verify':
+                        cmd.append(str(self.speaker_threshold))
+                    out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True, timeout=20)
+                    res = json.loads(out)
+                    GLib.idle_add(self._vp_capture_done, active_mode, res, '')
+                except Exception as exc:
+                    GLib.idle_add(self._vp_capture_done, active_mode, {}, str(exc))
+                finally:
+                    if wav:
+                        wav.unlink(missing_ok=True)
+
+            threading.Thread(target=finish, daemon=True).start()
+            return
+
+        rt = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / 'qingyin'
+        rt.mkdir(parents=True, exist_ok=True)
+        self.vp_wav = rt / f'settings_vp_{mode}.wav'
+        self.vp_wav.unlink(missing_ok=True)
+        cmd = ['pw-record', '--rate', '16000', '--channels', '1', '--format', 's16', '--media-role', 'Communication']
+        mic = self.sources[self.mic.get_selected()][0] if hasattr(self, 'mic') else self.config.get('microphone')
+        if mic:
+            cmd += ['--target', mic]
+        cmd.append(str(self.vp_wav))
+        try:
+            self.vp_recorder = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.vp_mode = mode
+            if mode == 'enroll':
+                self.vp_enroll_btn.set_label('停止并录入声纹')
+                self.vp_verify_btn.set_sensitive(False)
+                self.vp_status.set_text('● 正在录制本人声纹… 请清晰朗读上方提示句（约 3 秒），说完点击「停止并录入声纹」。')
+            else:
+                self.vp_verify_btn.set_label('停止并检测匹配')
+                self.vp_enroll_btn.set_sensitive(False)
+                self.vp_status.set_text('● 正在录音测试… 自己说一句或播放他人声音，说完点击「停止并检测匹配」。')
+        except Exception as exc:
+            self.vp_status.set_text(f'无法启动声纹录音：{exc}')
+
+    def _vp_capture_done(self, mode, res, error):
+        if self.closed:
+            return False
+        self.vp_enroll_btn.set_label('录制声纹样本')
+        self.vp_verify_btn.set_label('实测声纹匹配')
+        if error:
+            self.vp_status.set_text(f'操作失败：{error}')
+        elif not res.get('ok'):
+            self.vp_status.set_text(f"未完成：{res.get('error', '未知错误')}")
+        elif mode == 'enroll':
+            cnt = res.get('count', 1)
+            dur = res.get('duration', 0.0)
+            cons = res.get('consistency', 1.0)
+            extra = f' · 与已有声纹一致性 {cons:.2f}' if cnt > 1 else ''
+            self.vp_status.set_text(f'✓ 已录入第 {cnt} 段声纹（有效语音 {dur:.1f}s{extra}，原录音已立即删除）。')
+            if not self.speaker_verify.get_active():
+                self.speaker_verify.set_active(True)
+                self.say('已录入声纹并自动开启「仅识别本人声音」· 请点击保存生效', 'dirty')
+        else:
+            score = res.get('score', 0.0)
+            eff = res.get('effective_threshold', self.speaker_threshold)
+            if res.get('matched'):
+                self.vp_status.set_text(f'✓ 匹配本人声纹 · 相似度 {score:.3f} ≥ 阈值 {eff:.2f}（本次录音已放行）。')
+            else:
+                self.vp_status.set_text(f'✕ 非本人声音已拦截 · 相似度 {score:.3f} < 阈值 {eff:.2f}。')
+        self.sync_voiceprint_ui()
+        return False
+
+    def clear_voiceprint(self, *_):
+        _, prof_p = _voiceprint_paths()
+        prof_p.unlink(missing_ok=True)
+        if self.speaker_verify.get_active():
+            self.speaker_verify.set_active(False)
+        self.sync_voiceprint_ui()
+        self.vp_status.set_text('已清空本地本人声纹数据。')
 
     def refresh_microphones(self, *_):
         selected_key = self.sources[self.mic.get_selected()][0]
@@ -1904,6 +2157,8 @@ class Settings(Gtk.Application):
                     clipboard_fallback=self.clipboard_fb.get_active(),
                     clean_fillers=self.clean_fillers.get_active(),
                     sound_feedback=self.sound_fb.get_active(),
+                    speaker_verify=self.speaker_verify.get_active(),
+                    speaker_threshold=self.speaker_threshold,
                     show_panel=self.panel.get_active(),
                     live_preview=self.preview.get_active(),
                     microphone=self.sources[self.mic.get_selected()][0],

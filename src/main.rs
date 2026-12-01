@@ -59,6 +59,10 @@ struct Config {
     clean_fillers: bool,
     #[serde(default)]
     precise_model: String,
+    #[serde(default)]
+    speaker_verify: bool,
+    #[serde(default = "default_speaker_threshold")]
+    speaker_threshold: f32,
 }
 fn default_punctuation() -> bool {
     true
@@ -75,6 +79,9 @@ fn default_gpu_min_free() -> u64 {
 fn default_idle_unload() -> u64 {
     300
 }
+fn default_speaker_threshold() -> f32 {
+    0.55
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct State {
     phase: String,
@@ -82,9 +89,13 @@ struct State {
     text: String,
     started: f64,
 }
+struct Transcription {
+    text: String,
+    speaker_rejected: bool,
+}
 enum Event {
     Ready,
-    Result(io::Result<String>),
+    Result(io::Result<Transcription>),
 }
 fn chinese_error(error: &io::Error) -> String {
     let raw = error.to_string();
@@ -177,7 +188,7 @@ impl Worker {
             writeln!(stream, "{hello}")?;
             stream.flush()?;
             let reader = thread::spawn(move || {
-                let result = (|| -> io::Result<String> {
+                let result = (|| -> io::Result<Transcription> {
                     let v = worker_reply(&mut output)?;
                     if v["ready"] != true {
                         return Err(io::Error::other("本地模型未就绪"));
@@ -187,14 +198,18 @@ impl Worker {
                     writeln!(
                         stream,
                         "{}",
-                        json!({"path":path,"language":c.language,"beam_size":c.beam_size,"hotwords":c.hotwords,"rime_dictionary":c.rime_dictionary,"punctuation":c.punctuation,"learning":c.learning,"clean_fillers":c.clean_fillers,"context":context})
+                        json!({"path":path,"language":c.language,"beam_size":c.beam_size,"hotwords":c.hotwords,"rime_dictionary":c.rime_dictionary,"punctuation":c.punctuation,"learning":c.learning,"clean_fillers":c.clean_fillers,"speaker_verify":c.speaker_verify,"speaker_threshold":c.speaker_threshold,"context":context})
                     )?;
                     stream.flush()?;
                     let v = worker_reply(&mut output)?;
-                    v["text"]
+                    let text = v["text"]
                         .as_str()
                         .map(str::to_owned)
-                        .ok_or_else(|| io::Error::other("识别结果格式错误"))
+                        .ok_or_else(|| io::Error::other("识别结果格式错误"))?;
+                    Ok(Transcription {
+                        text,
+                        speaker_rejected: v["speaker_rejected"].as_bool().unwrap_or(false),
+                    })
                 })();
                 let _ = tx.send(Event::Result(result));
             });
@@ -221,7 +236,7 @@ impl Worker {
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let reader = thread::spawn(move || {
-            let result = (|| -> io::Result<String> {
+            let result = (|| -> io::Result<Transcription> {
                 let v = worker_reply(&mut output)?;
                 if v["ready"] != true {
                     return Err(io::Error::other("本地模型未就绪"));
@@ -232,14 +247,18 @@ impl Worker {
                 writeln!(
                     input,
                     "{}",
-                    json!({"path":path,"language":c.language,"beam_size":c.beam_size,"hotwords":c.hotwords,"rime_dictionary":c.rime_dictionary,"punctuation":c.punctuation,"learning":c.learning,"clean_fillers":c.clean_fillers,"context":context})
+                    json!({"path":path,"language":c.language,"beam_size":c.beam_size,"hotwords":c.hotwords,"rime_dictionary":c.rime_dictionary,"punctuation":c.punctuation,"learning":c.learning,"clean_fillers":c.clean_fillers,"speaker_verify":c.speaker_verify,"speaker_threshold":c.speaker_threshold,"context":context})
                 )?;
                 input.flush()?;
                 let v = worker_reply(&mut output)?;
-                v["text"]
+                let text = v["text"]
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| io::Error::other("识别结果格式错误"))
+                    .ok_or_else(|| io::Error::other("识别结果格式错误"))?;
+                Ok(Transcription {
+                    text,
+                    speaker_rejected: v["speaker_rejected"].as_bool().unwrap_or(false),
+                })
             })();
             let _ = tx.send(Event::Result(result));
         });
@@ -960,13 +979,19 @@ fn daemon(home: PathBuf, mut cfg: Config, cli_precise: bool) -> io::Result<()> {
             }
             let _ = fs::remove_file(rt.join("recording.wav"));
             match result {
-                Ok(text) if text.is_empty() => {
+                Ok(out) if out.speaker_rejected => {
+                    set_state(&state, &path, "result", "已过滤非本人声音 · 录音已删除", "");
+                    if !cfg.show_panel {
+                        notify("未匹配本人声纹，已忽略非本人声音。");
+                    }
+                }
+                Ok(out) if out.text.is_empty() => {
                     set_state(&state, &path, "result", "没有检测到语音，请检查麦克风", "");
                     if !cfg.show_panel {
                         notify("没有检测到语音，请检查麦克风。");
                     }
                 }
-                Ok(text) => {
+                Ok(Transcription { text, .. }) => {
                     let delivery = if !cfg.auto_input {
                         Err("设置中已关闭自动输入".to_owned())
                     } else if !same_input_target(
@@ -1299,5 +1324,14 @@ mod tests {
         // 16000 Hz * 0.04s = 640 samples = 1280 bytes + 44 header
         assert_eq!(bytes.len(), 44 + 1280);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn legacy_config_defaults_speaker_verify_safely() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"model":"x","device":"cpu","language":"zh","auto_input":true,"microphone":null,"max_seconds":60}"#,
+        )
+        .unwrap();
+        assert!(!cfg.speaker_verify);
+        assert!((cfg.speaker_threshold - 0.55).abs() < 1e-4);
     }
 }

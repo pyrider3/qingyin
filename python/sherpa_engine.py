@@ -476,6 +476,7 @@ def serve(model_dir, run=None):
     from punctuation import restore
     import learning
     import rime_dictionary
+    import speaker
 
     model_dir = Path(model_dir)
     spec = detect_model(model_dir)
@@ -490,6 +491,9 @@ def serve(model_dir, run=None):
         sys.exit(1)
 
     vad = build_vad()
+    spk_extractor = None
+    spk_checked_load = False
+    spk_cache = {'mtime': None, 'profile': None}
     kind = spec['kind']
     print(json.dumps({'ready': True, 'device': 'cpu'}), flush=True)
     for line in sys.stdin:
@@ -500,7 +504,34 @@ def serve(model_dir, run=None):
             if len(samples) == 0:
                 print(json.dumps({'text': ''}, ensure_ascii=False), flush=True)
                 continue
-            samples = trim_silence(samples, vad=vad)
+            spk_checked = False
+            if request.get('speaker_verify', False):
+                vp = speaker.profile_path()
+                try:
+                    mt = vp.stat().st_mtime if vp.is_file() else None
+                except OSError:
+                    mt = None
+                if mt != spk_cache['mtime']:
+                    spk_cache = {'mtime': mt, 'profile': speaker.load_profile(vp) if mt is not None else None}
+                if spk_cache['profile'] is not None:
+                    if not spk_checked_load:
+                        spk_extractor = speaker.build_extractor()
+                        spk_checked_load = True
+                    if spk_extractor is not None:
+                        thresh = float(request.get('speaker_threshold', speaker.DEFAULT_THRESHOLD))
+                        samples, spk_info = speaker.filter_audio(
+                            samples, spk_extractor, spk_cache['profile'], threshold=thresh, vad=vad
+                        )
+                        spk_checked = spk_info['checked']
+                        if spk_info['rejected']:
+                            print(json.dumps({
+                                'text': '',
+                                'speaker_rejected': True,
+                                'speaker_score': spk_info['max_score'],
+                            }, ensure_ascii=False), flush=True)
+                            continue
+            if not spk_checked:
+                samples = trim_silence(samples, vad=vad)
 
             vocabulary = {'rules': []}
             if request.get('learning', True):

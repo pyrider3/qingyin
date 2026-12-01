@@ -23,6 +23,7 @@ import normalize
 import numpy as np
 import phonetics
 import sherpa_engine
+import speaker
 
 # 1. Zero-ffmpeg direct WAV reading for 16kHz mono s16 PCM
 with tempfile.TemporaryDirectory() as tmp:
@@ -265,3 +266,72 @@ if vad_obj is not None:
     out_vad = sherpa_engine.trim_silence(padded, vad=vad_obj, rate=rate)
     assert len(out_vad) >= int(rate * 0.2)
 print('PASS: v2.5 silence trimming (RMS fallback + optional Silero VAD)')
+
+# 8. Voiceprint locking (speaker.py): private storage, multi-segment & sliding-window filtering, rejection
+class FakeExtractor:
+    """Deterministic speaker embedding mock: positive DC/high-freq = owner, negative/low-freq = other."""
+    class Stream:
+        def __init__(self):
+            self.buf = np.zeros(0, dtype=np.float32)
+        def accept_waveform(self, _sr, audio):
+            self.buf = np.concatenate([self.buf, np.asarray(audio, dtype=np.float32)])
+        def input_finished(self):
+            pass
+    def create_stream(self):
+        return self.Stream()
+    def is_ready(self, stream):
+        return len(stream.buf) >= 1600
+    def compute(self, stream):
+        # Owner uses 600 Hz tone; impostor uses 180 Hz tone. Measure spectral energy ratio at 600 vs 180 Hz.
+        n = len(stream.buf)
+        t_axis = np.arange(n, dtype=np.float32) / 16000.0
+        e_owner = float(np.abs(np.mean(stream.buf * np.exp(-2j * np.pi * 600.0 * t_axis))))
+        e_other = float(np.abs(np.mean(stream.buf * np.exp(-2j * np.pi * 180.0 * t_axis))))
+        return [e_owner, e_other, 0.0, 0.0]
+
+with tempfile.TemporaryDirectory() as tmp:
+    vp_file = Path(tmp) / 'private/voiceprint.json'
+    ext = FakeExtractor()
+    t12 = np.linspace(0, 1.2, int(rate * 1.2), dtype=np.float32)
+    owner_seg = (0.3 * np.sin(2 * np.pi * 600.0 * t12)).astype(np.float32)
+    other_seg = (0.3 * np.sin(2 * np.pi * 180.0 * t12)).astype(np.float32)
+    gap = np.zeros(int(rate * 0.6), dtype=np.float32)
+
+    owner_emb = speaker.extract_embedding(owner_seg, ext, rate=rate)
+    res1 = speaker.add_sample(owner_emb, 1.2, path=vp_file)
+    res2 = speaker.add_sample(owner_emb, 1.3, path=vp_file)
+    assert res1['ok'] and res2['count'] == 2 and res2['consistency'] > 0.99
+    assert vp_file.stat().st_mode & 0o777 == 0o600
+    assert vp_file.parent.stat().st_mode & 0o777 == 0o700
+    prof = speaker.load_profile(vp_file)
+
+    # Case A: Mixed paused utterance [impostor] [gap] [owner] [gap] [impostor] -> keeps ONLY owner!
+    mixed = np.concatenate([other_seg, gap, owner_seg, gap, other_seg])
+    kept_audio, info = speaker.filter_audio(mixed, ext, prof, threshold=0.55, vad=None, rate=rate)
+    assert info['checked'] and not info['rejected'] and info['kept_segments'] == 1, info
+    assert len(kept_audio) < len(mixed) * 0.45 and len(kept_audio) >= len(owner_seg)
+
+    # Case B: Continuous no-pause switch [impostor 2.0s][owner 2.2s] -> sliding windows drop impostor prefix!
+    t20 = np.linspace(0, 2.0, int(rate * 2.0), dtype=np.float32)
+    t22 = np.linspace(0, 2.2, int(rate * 2.2), dtype=np.float32)
+    cont = np.concatenate([
+        (0.3 * np.sin(2 * np.pi * 180.0 * t20)).astype(np.float32),
+        (0.3 * np.sin(2 * np.pi * 600.0 * t22)).astype(np.float32),
+    ])
+    kept_cont, info_cont = speaker.filter_audio(cont, ext, prof, threshold=0.55, vad=None, rate=rate)
+    assert info_cont['checked'] and not info_cont['rejected'], info_cont
+    assert len(kept_cont) < len(cont) * 0.78
+
+    # Case C: 100% impostor -> rejected with empty audio!
+    rej_audio, info_rej = speaker.filter_audio(other_seg, ext, prof, threshold=0.55, vad=None, rate=rate)
+    assert info_rej['checked'] and info_rej['rejected'] and len(rej_audio) == 0, info_rej
+
+    speaker.clear_profile(vp_file)
+    assert speaker.load_profile(vp_file) is None
+
+# Optional real 3D-Speaker CAM++ ONNX smoke check when installed locally.
+real_ext = speaker.build_extractor()
+if real_ext is not None:
+    real_emb = speaker.extract_embedding(tone, real_ext, rate=rate)
+    assert real_emb is not None and len(real_emb) == 192
+print('PASS: voiceprint private storage, multi-segment/window filtering, rejection & optional CAM++ ONNX')

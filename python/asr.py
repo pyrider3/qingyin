@@ -10,6 +10,7 @@ import learning
 import rime_dictionary
 from prompt_budget import prepare
 import sherpa_engine
+import speaker
 model_dir = Path(sys.argv[1])
 device = sys.argv[2] if len(sys.argv) > 2 else "cuda"
 if sherpa_engine.is_model(model_dir):
@@ -28,10 +29,28 @@ except Exception as exc:
     print(json.dumps({"error": str(exc)}, ensure_ascii=False), flush=True)
     sys.exit(1)
 print(json.dumps({"ready": True, "device": device}), flush=True)
+spk_extractor = None
+spk_checked_load = False
 for line in sys.stdin:
     try:
         request = json.loads(line)
         samples = load_audio(request["path"], run=subprocess.run)
+        if request.get('speaker_verify', False):
+            prof = speaker.load_profile()
+            if prof is not None:
+                if not spk_checked_load:
+                    spk_extractor = speaker.build_extractor()
+                    spk_checked_load = True
+                if spk_extractor is not None:
+                    thresh = float(request.get('speaker_threshold', speaker.DEFAULT_THRESHOLD))
+                    samples, spk_info = speaker.filter_audio(samples, spk_extractor, prof, threshold=thresh)
+                    if spk_info['rejected']:
+                        print(json.dumps({
+                            "text": "",
+                            "speaker_rejected": True,
+                            "speaker_score": spk_info['max_score'],
+                        }, ensure_ascii=False), flush=True)
+                        continue
         vocabulary = {'rules': []}
         if request.get('learning', True):
             try:
